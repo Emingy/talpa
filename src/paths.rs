@@ -60,7 +60,11 @@ fn config_dir() -> Option<PathBuf> {
 }
 #[cfg(target_os = "windows")]
 fn log_dir_inner() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(APP).join("logs"))
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join(APP)
+            .join("logs"),
+    )
 }
 
 /// The standard config file path, falling back to `./config.yml` if the
@@ -69,6 +73,17 @@ pub fn default_config_path() -> PathBuf {
     config_dir()
         .map(|d| d.join("config.yml"))
         .unwrap_or_else(|| PathBuf::from("config.yml"))
+}
+
+pub fn legacy_config_path(path: &std::path::Path) -> PathBuf {
+    let sibling = path.with_extension("toml");
+    if cfg!(target_os = "macos")
+        && !sibling.exists()
+        && let Some(base) = path.parent().and_then(|d| d.parent())
+    {
+        return base.join("Talpa/config.toml");
+    }
+    sibling
 }
 
 /// The log file path (`<log dir>/talpa.log`), or `None` if the directory
@@ -83,5 +98,6 @@ pub fn create_default_config(path: &std::path::Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, DEFAULT_CONFIG)
+    use std::io::Write;
+    std::fs::File::create_new(path)?.write_all(DEFAULT_CONFIG.as_bytes())
 }

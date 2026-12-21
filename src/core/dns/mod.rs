@@ -8,19 +8,85 @@ use crate::config::{self, config};
 use crate::core::tunnel;
 use crate::platform::{self, DnsConfigurator};
 
+mod constants;
 mod forwarder;
 mod handler;
+#[cfg(test)]
+mod tests;
+mod types;
 mod utils;
 
 use handler::Handler;
 
+static DNS_OWNER: tokio::sync::Mutex<bool> = tokio::sync::Mutex::const_new(false);
+
 pub struct Server;
 
 impl Server {
-    pub async fn start(shutdown: CancellationToken) -> Result<()> {
-        Self::apply_split_dns().await;
-        platform::Sys::flush_cache().await;
+    pub async fn resolve_ipv4(name: &str, target: Option<&str>) -> Result<std::net::Ipv4Addr> {
+        use hickory_proto::{
+            op::{Message, Query},
+            rr::{Name, RData, RecordType},
+        };
+        let mut request = Message::query();
+        request.metadata.recursion_desired = true;
+        request.queries.push(Query::query(
+            Name::from_ascii(format!("{name}."))?,
+            RecordType::A,
+        ));
+        let reply = utils::cached(&request.to_vec()?, target, request.metadata.id).await?;
+        let cfg = config();
+        Message::from_vec(&reply)?
+            .answers
+            .into_iter()
+            .filter_map(|r| {
+                if let RData::A(a) = r.data {
+                    Some(a.0)
+                } else {
+                    None
+                }
+            })
+            .find(|ip| {
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_link_local()
+                    && !cfg.tun.fake_ip_range.contains(ip)
+                    && (target.is_some()
+                        || !crate::core::routing::routes(&cfg).any(|(net, _)| net.contains(ip)))
+            })
+            .ok_or_else(|| crate::error::Error::Unavailable(name.into()).into())
+    }
 
+    pub async fn probe(target: &str, name: &str) -> Result<()> {
+        use hickory_proto::{
+            op::{Message, Query, ResponseCode},
+            rr::{Name, RecordType},
+        };
+        let mut request = Message::query();
+        request.metadata.recursion_desired = true;
+        request.queries.push(Query::query(
+            Name::from_ascii(format!("{}.", name.trim_end_matches('.')))?,
+            RecordType::A,
+        ));
+        let packet = request.to_vec()?;
+        let response = tokio::time::timeout(
+            constants::QUERY_TIMEOUT,
+            forwarder::Forwarder::forward_via_socks(&packet, target),
+        )
+        .await??;
+        let reply = Message::from_vec(&response)?;
+        if reply.metadata.id != request.metadata.id
+            || reply.queries != request.queries
+            || reply.metadata.response_code != ResponseCode::NoError
+            || reply.answers.is_empty()
+        {
+            return Err(crate::error::Error::Unavailable("DNS".into()).into());
+        }
+        Ok(())
+    }
+
+    pub async fn start(shutdown: CancellationToken) -> Result<()> {
         let cfg = config();
         let socket = Arc::new(UdpSocket::bind(&cfg.dns.listen_addr).await?);
         // Also listen on TCP: resolvers fall back to DNS-over-TCP when a UDP
@@ -28,6 +94,10 @@ impl Server {
         // CNAME chains / many A records). Without it, Windows' TCP retry hits a
         // closed port and fails the whole lookup with a connection reset.
         let tcp = TcpListener::bind(&cfg.dns.listen_addr).await?;
+        let mut active = DNS_OWNER.lock().await;
+        *active = true;
+        Self::apply_split_dns().await?;
+        platform::Sys::flush_cache().await;
         log::info!("DNS proxy running on {} (udp+tcp)", cfg.dns.listen_addr);
 
         let udp_shutdown = shutdown.clone();
@@ -50,8 +120,9 @@ impl Server {
                         };
                         let packet = buf[..size].to_vec();
                         let socket = socket.clone();
+                        let cancel=udp_shutdown.clone();
                         tokio::spawn(async move {
-                            Handler::handle(packet, client_addr, socket).await;
+                            tokio::select!{_=cancel.cancelled()=>{},_=Handler::handle(packet,client_addr,socket)=>{}}
                         });
                     }
                     // On stop, break so the socket is dropped and :53 is released.
@@ -65,7 +136,10 @@ impl Server {
                 tokio::select! {
                     accept = tcp.accept() => {
                         match accept {
-                            Ok((stream, _)) => { tokio::spawn(Self::serve_tcp(stream)); }
+                            Ok((stream, _)) => { let cancel=shutdown.clone();
+                                tokio::spawn(async move{
+                                    tokio::select!{_=cancel.cancelled()=>{},_=Self::serve_tcp(stream)=>{}}
+                                }); }
                             // Don't let a transient accept error kill the listener.
                             Err(e) => log::debug!("[DNS] tcp accept error (ignored): {e}"),
                         }
@@ -113,33 +187,48 @@ impl Server {
 
     /// Points the OS at our server for the currently-enabled domain masks and
     /// clears any disabled ones, via the platform split-DNS backend.
-    async fn apply_split_dns() {
+    async fn apply_split_dns() -> Result<()> {
         let cfg = config();
         let tun = tunnel::active_tun();
         let (enabled, disabled): (Vec<String>, Vec<String>) = cfg
-            .domains
-            .iter()
-            .cloned()
+            .masks()
+            .into_iter()
             .partition(|m| config::domain_enabled(m));
 
         if !disabled.is_empty() {
             platform::Sys::clear(tun.as_ref(), &disabled).await;
         }
-        if let Err(e) = platform::Sys::apply(tun.as_ref(), &cfg.dns.listen_addr, &enabled).await {
-            log::error!("[DNS] split-DNS apply failed: {e}");
-        }
+        platform::Sys::apply(tun.as_ref(), &cfg.dns.listen_addr, &enabled).await
+    }
+
+    pub async fn flush() {
+        utils::clear();
+        platform::Sys::flush_cache().await;
     }
 
     /// Re-applies split-DNS to match the current domain toggles and flushes the
     /// DNS cache. Called by the UI when a domain is toggled while running.
     pub async fn reconcile() {
-        Self::apply_split_dns().await;
+        let active = DNS_OWNER.lock().await;
+        if !*active {
+            return;
+        }
+        if let Err(e) = Self::apply_split_dns().await {
+            log::error!("{e}")
+        }
+        utils::clear();
         platform::Sys::flush_cache().await;
     }
 
     pub async fn stop() {
+        let mut active = DNS_OWNER.lock().await;
+        if !*active {
+            return;
+        }
+        *active = false;
+        utils::clear();
         let tun = tunnel::active_tun();
-        platform::Sys::clear(tun.as_ref(), &config().domains).await;
+        platform::Sys::clear(tun.as_ref(), &config().masks()).await;
         platform::Sys::flush_cache().await;
     }
 }

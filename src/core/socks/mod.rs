@@ -1,85 +1,175 @@
+mod constants;
+pub mod guardian;
+#[cfg(test)]
+mod tests;
+mod types;
+mod utils;
+
+use crate::{config::config, error::Error};
 use anyhow::Result;
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
-use tokio::net::TcpStream;
-use tokio::process::Command;
+use std::sync::{Mutex, atomic::Ordering::Relaxed};
+use tokio_util::sync::CancellationToken;
+pub use types::{Lease, Proxy};
+use types::{Manager, Worker};
 
-use crate::config::config;
-use crate::platform::{self, ProcessControl};
+static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
+static MANAGER: tokio::sync::Mutex<Option<Manager>> = tokio::sync::Mutex::const_new(None);
 
-// How long to wait for ssh to bring the SOCKS port up before giving up.
-const READY_TIMEOUT: Duration = Duration::from_secs(15);
-const READY_POLL_INTERVAL: Duration = Duration::from_millis(200);
-
-// Stores the PID of the running ssh process so stop() can kill it.
-static SSH_PID: LazyLock<Mutex<Option<u32>>> = LazyLock::new(|| Mutex::new(None));
-
-pub struct Proxy;
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Relaxed);
+    }
+}
 
 impl Proxy {
-    pub async fn start() -> Result<()> {
-        let cfg = config();
-        let socks_port = cfg.socks.port.to_string();
-
-        let mut child = platform::quiet(
-            Command::new("ssh").args([
-                "-D", &socks_port,
-                "-N",
-                "-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=no",
-                "-o", "ExitOnForwardFailure=yes",
-                &cfg.ssh.target,
-            ]),
-        )
-        .spawn()?;
-
-        *SSH_PID.lock().unwrap() = child.id();
-        log::info!("[SOCKS5] tunnel via {} on 0.0.0.0:{socks_port}", cfg.ssh.target);
-
-        tokio::spawn(async move {
-            let status = child.wait().await;
-            let was_stopped = SSH_PID.lock().unwrap().take().is_none();
-            if !was_stopped
-                && let Ok(s) = status
-            {
-                log::error!("[SOCKS5] ssh exited unexpectedly with {s}");
-            }
-        });
-
-        // Block until the SOCKS port actually accepts connections, so the next
-        // stages (TUN, DNS) only start once the proxy is really up.
-        Self::wait_until_ready(cfg.socks.addr().as_str()).await?;
-
+    pub async fn check(addr: &str) -> Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), utils::verify_socks(addr))
+            .await??;
         Ok(())
     }
 
-    /// Polls the SOCKS address until it accepts a TCP connection, or fails after
-    /// [`READY_TIMEOUT`]. ssh's `-N -D` listener appears a moment after spawn.
-    async fn wait_until_ready(addr: &str) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
-        loop {
-            match TcpStream::connect(addr).await {
-                Ok(_) => {
-                    log::info!("[SOCKS5] proxy ready on {addr}");
-                    return Ok(());
-                }
-                Err(_) if tokio::time::Instant::now() < deadline => {
-                    // ssh hasn't bound the port yet — but bail early if it died.
-                    if SSH_PID.lock().unwrap().is_none() {
-                        anyhow::bail!("ssh exited before the SOCKS port came up");
+    pub async fn start() -> Result<()> {
+        let mut manager = MANAGER.lock().await;
+        if manager.is_some() {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+        }
+        let cfg = config();
+        crate::core::routing::check_interfaces(&cfg)?;
+        let stop = CancellationToken::new();
+        let mut targets = Vec::new();
+        let mut workers = Vec::new();
+        for target in cfg.targets() {
+            if targets.iter().any(|t| t == target) {
+                continue;
+            }
+            let addr = targets.is_empty().then(|| cfg.socks.addr());
+            for (addr, dns) in [(addr, false), (None, true)] {
+                match utils::launch(target, addr, dns, &stop).await {
+                    Ok(worker) => workers.push(worker),
+                    Err(e) => {
+                        utils::finish(workers).await;
+                        return Err(e.into());
                     }
-                    tokio::time::sleep(READY_POLL_INTERVAL).await;
                 }
-                Err(e) => anyhow::bail!("SOCKS proxy did not become ready on {addr}: {e}"),
+            }
+            targets.push(target.to_string());
+        }
+        *WORKERS.lock().unwrap() = workers;
+        let token = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut managers = tokio::task::JoinSet::new();
+            for target in targets {
+                managers.spawn(utils::manage(target, cfg.ssh.clone(), token.clone()));
+            }
+            while managers.join_next().await.is_some() {}
+        });
+        *manager = Some(Manager { stop, task });
+        Ok(())
+    }
+
+    pub fn available(target: &str) -> bool {
+        WORKERS.lock().unwrap().iter().any(|w| {
+            w.lane.target == target
+                && !w.lane.dns
+                && !w.lane.draining.load(Relaxed)
+                && w.lane.ready.load(Relaxed)
+        })
+    }
+
+    pub fn dns_addr(target: &str) -> Result<String> {
+        WORKERS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.lane.dns && w.lane.target == target && w.lane.ready.load(Relaxed))
+            .map(|w| w.lane.addr.clone())
+            .ok_or_else(|| Error::Unavailable(target.into()).into())
+    }
+
+    pub fn acquire(target: &str) -> Result<Lease> {
+        let workers = WORKERS.lock().unwrap();
+        let lane = workers
+            .iter()
+            .map(|w| &w.lane)
+            .filter(|l| {
+                !l.dns && !l.draining.load(Relaxed) && l.target == target && l.ready.load(Relaxed)
+            })
+            .min_by_key(|l| utils::score(l))
+            .ok_or_else(|| Error::Unavailable(target.into()))?;
+        lane.active.fetch_add(1, Relaxed);
+        lane.arrivals.fetch_add(1, Relaxed);
+        Ok(Lease(lane.clone()))
+    }
+
+    pub fn latency() -> u64 {
+        WORKERS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|w| !w.lane.dns && w.lane.ready.load(Relaxed))
+            .map(|w| w.lane.latency.load(Relaxed))
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub async fn check_workers() -> Result<()> {
+        let lanes: Vec<_> = WORKERS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|w| w.lane.ready.load(Relaxed))
+            .map(|w| w.lane.clone())
+            .collect();
+        for lane in lanes {
+            if Self::check(&lane.addr).await.is_err()
+                && Self::check(&lane.addr).await.is_err()
+                && lane.ready.swap(false, Relaxed)
+            {
+                lane.restart.notify_one();
+                return Err(Error::Unavailable(lane.addr.clone()).into());
             }
         }
+        Ok(())
+    }
+
+    pub fn summary() -> Vec<String> {
+        WORKERS
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                let l = &w.lane;
+                let role = if l.dns {
+                    constants::DNS
+                } else {
+                    constants::TRAFFIC
+                };
+                let icon = if l.draining.load(Relaxed) {
+                    "◌"
+                } else if l.ready.load(Relaxed) {
+                    "●"
+                } else {
+                    "○"
+                };
+                format!(
+                    "{icon} {role} {} · {} · {} ms · {} B",
+                    l.addr,
+                    l.active.load(Relaxed),
+                    l.latency.load(Relaxed),
+                    l.bytes.load(Relaxed)
+                )
+            })
+            .collect()
     }
 
     pub async fn stop() {
-        let pid = SSH_PID.lock().unwrap().take();
-        if let Some(pid) = pid {
-            platform::Sys::terminate_pid(pid).await;
-            log::info!("[SOCKS5] tunnel stopped (pid {pid})");
+        let mut manager = MANAGER.lock().await;
+        if let Some(manager) = manager.take() {
+            manager.stop.cancel();
+            let _ = manager.task.await;
         }
+        let workers = std::mem::take(&mut *WORKERS.lock().unwrap());
+        utils::finish(workers).await;
+        log::info!("{}", constants::STOPPED);
     }
 }

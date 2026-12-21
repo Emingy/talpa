@@ -100,12 +100,7 @@ fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
         // Drop any pre-release/build suffix on the patch component.
-        parts
-            .next()?
-            .split(['-', '+'])
-            .next()?
-            .parse()
-            .ok()?,
+        parts.next()?.split(['-', '+']).next()?.parse().ok()?,
     ))
 }
 

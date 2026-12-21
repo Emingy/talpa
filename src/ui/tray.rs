@@ -3,9 +3,11 @@ use tao::event_loop::EventLoopProxy;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
-use super::controller::{Controller, Status};
 use super::UserEvent;
+use super::controller::{Controller, Status};
+use super::live::Window;
 use crate::config;
+use crate::core::socks::Proxy;
 use crate::update::UpdateStatus;
 
 /// A 32×32 RGBA dot used as the tray icon on every platform; its color encodes
@@ -13,10 +15,10 @@ use crate::update::UpdateStatus;
 fn status_icon(status: Status) -> tray_icon::Icon {
     const SIZE: i32 = 32;
     let (r, g, b) = match status {
-        Status::Running => (46, 204, 113),    // green
+        Status::Running => (46, 204, 113),     // green
         Status::Processing => (120, 190, 240), // light blue
-        Status::Error => (231, 76, 60),       // red
-        Status::Stopped => (149, 165, 166),   // grey
+        Status::Error => (231, 76, 60),        // red
+        Status::Stopped => (149, 165, 166),    // grey
     };
     let c = (SIZE - 1) as f32 / 2.0;
     let radius = c - 1.0;
@@ -54,6 +56,14 @@ struct MenuModel {
     start: MenuItem,
     stop: MenuItem,
     open: MenuItem,
+    settings: MenuItem,
+    kill: CheckMenuItem,
+    metrics: MenuItem,
+    report: MenuItem,
+    flush: MenuItem,
+    reconnect: MenuItem,
+    profiles: Vec<(usize, CheckMenuItem)>,
+    _profiles: Submenu,
     logs: MenuItem,
     reload: MenuItem,
     quit: MenuItem,
@@ -64,6 +74,7 @@ struct MenuModel {
 /// The status-bar UI: a tray icon plus the controller it drives.
 pub struct Ui {
     tray: TrayIcon,
+    icon: std::cell::Cell<Status>,
     controller: Controller,
     menu: MenuModel,
     /// Latest update-check outcome; `None` while the check is still in flight.
@@ -85,7 +96,13 @@ impl Ui {
             .with_icon(status_icon(Status::Stopped))
             .build()?;
 
-        let ui = Self { tray, controller, menu, update_status: None };
+        let ui = Self {
+            tray,
+            icon: std::cell::Cell::new(Status::Stopped),
+            controller,
+            menu,
+            update_status: None,
+        };
         ui.refresh_state();
 
         // Check GitHub for a newer release; the result comes back as a
@@ -100,7 +117,11 @@ impl Ui {
     fn build_menu() -> Result<MenuModel> {
         let menu = Menu::new();
 
-        let version = MenuItem::new(format!("Talpa v{}", crate::update::CURRENT_VERSION), false, None);
+        let version = MenuItem::new(
+            format!("Talpa v{}", crate::update::CURRENT_VERSION),
+            false,
+            None,
+        );
         // Disabled until the background check resolves; becomes a clickable
         // "update available" button (or a status line) via `apply_update_status`.
         let update = MenuItem::new("Checking for updates…", false, None);
@@ -115,10 +136,23 @@ impl Ui {
         let submenu = Submenu::new("Domains", true);
         let mut domains = Vec::new();
         let cfg = config::config();
-        if cfg.domains.is_empty() {
+        let settings = MenuItem::new("Настройки…", true, None);
+        let kill = CheckMenuItem::new("Kill Switch", true, cfg.kill_switch, None);
+        let metrics = MenuItem::new("Статистика и подключения…", true, None);
+        let report = MenuItem::new("Диагностика…", true, None);
+        let flush = MenuItem::new("Очистить кеш DNS", true, None);
+        let reconnect = MenuItem::new("Переподключиться", false, None);
+        let profile_menu = Submenu::new("Профили", !cfg.profiles.is_empty());
+        let mut profiles = Vec::new();
+        for (i, p) in cfg.profiles.iter().enumerate() {
+            let item = CheckMenuItem::new(&p.name, true, p.enabled, None);
+            profile_menu.append(&item)?;
+            profiles.push((i, item));
+        }
+        if cfg.masks().is_empty() {
             submenu.append(&MenuItem::new("(none configured)", false, None))?;
         } else {
-            for mask in &cfg.domains {
+            for mask in &cfg.masks() {
                 let item = CheckMenuItem::new(mask, true, config::domain_enabled(mask), None);
                 submenu.append(&item)?;
                 domains.push((mask.clone(), item));
@@ -133,7 +167,14 @@ impl Ui {
         menu.append(&start)?;
         menu.append(&stop)?;
         menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&reconnect)?;
+        menu.append(&metrics)?;
+        menu.append(&report)?;
+        menu.append(&flush)?;
         menu.append(&submenu)?;
+        menu.append(&profile_menu)?;
+        menu.append(&kill)?;
+        menu.append(&settings)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&open)?;
         menu.append(&logs)?;
@@ -144,6 +185,14 @@ impl Ui {
         Ok(MenuModel {
             menu,
             _version: version,
+            settings,
+            kill,
+            metrics,
+            report,
+            flush,
+            reconnect,
+            profiles,
+            _profiles: profile_menu,
             update,
             status,
             start,
@@ -205,11 +254,19 @@ impl Ui {
     /// the current pipeline [`Status`].
     fn refresh_state(&self) {
         let status = self.controller.status();
+        self.controller.publish(None);
+        if status != Status::Running {
+            self.menu.metrics.set_text("Статистика и подключения…");
+        }
         // Start is offered when stopped or after an error (to retry); Stop only
         // while running. Both are disabled mid-operation.
         self.menu
             .start
             .set_enabled(matches!(status, Status::Stopped | Status::Error));
+        self.menu.reconnect.set_enabled(status == Status::Running);
+        self.menu.kill.set_enabled(status != Status::Processing);
+        self.menu.settings.set_enabled(status != Status::Processing);
+        self.menu.flush.set_enabled(status == Status::Running);
         self.menu.stop.set_enabled(status == Status::Running);
         self.menu.status.set_text(match status {
             Status::Stopped => "Status: stopped",
@@ -217,7 +274,7 @@ impl Ui {
             Status::Running => "Status: running",
             Status::Error => "Status: error",
         });
-        let _ = self.tray.set_icon(Some(status_icon(status)));
+        self.set_icon(status);
     }
 
     /// Settles the UI after a spawned start finishes.
@@ -244,9 +301,38 @@ impl Ui {
         } else if id == self.menu.stop.id() {
             self.controller.stop();
             self.refresh_state();
-        } else if id == self.menu.reload.id() {
-            self.controller.reload();
+        } else if id == self.menu.settings.id() {
+            self.controller.window(Window::Settings);
+        } else if id == self.menu.metrics.id() {
+            self.controller.window(Window::Metrics);
+        } else if id == self.menu.report.id() {
+            self.controller.window(Window::Diagnostics);
+        } else if id == self.menu.flush.id() {
+            self.controller.flush();
+        } else if id == self.menu.kill.id() {
+            let enabled = self.menu.kill.is_checked();
+            if let Err(e) =
+                config::Config::toggle_kill_switch(self.controller.config_path().as_ref(), enabled)
+            {
+                self.menu.kill.set_checked(!enabled);
+                self.show_error(e.to_string())
+            } else {
+                self.controller.publish(None);
+            }
+        } else if let Some((i, item)) = self.menu.profiles.iter().find(|(_, item)| item.id() == id)
+        {
+            let old = config::config();
+            let mut next = (*old).clone();
+            next.profiles[*i].enabled = item.is_checked();
+            if let Err(e) = self.save_settings(next) {
+                self.show_error(e.to_string());
+            }
+        } else if id == self.menu.reconnect.id() || id == self.menu.reload.id() {
+            let result = self.controller.reload();
             self.rebuild_menu();
+            if let Err(e) = result {
+                self.show_error(e.to_string())
+            }
         } else if id == self.menu.open.id() {
             self.open_config();
         } else if id == self.menu.logs.id() {
@@ -256,13 +342,56 @@ impl Ui {
         } else if let Some((mask, item)) = self.menu.domains.iter().find(|(_, it)| it.id() == id) {
             let enabled = item.is_checked();
             config::set_domain_enabled(mask, enabled);
-            log::info!("[UI] domain {mask} {}", if enabled { "enabled" } else { "disabled" });
+            self.controller.publish(None);
+            log::info!(
+                "[UI] domain {mask} {}",
+                if enabled { "enabled" } else { "disabled" }
+            );
             if self.controller.is_running() {
                 self.controller.reconcile_dns();
             }
         }
 
         Action::None
+    }
+
+    pub fn show_error(&self, message: String) {
+        self.controller.publish(Some(message.clone()));
+        self.menu.status.set_text(&message);
+        log::error!("{message}");
+    }
+
+    pub fn save_settings(&mut self, next: config::Config) -> Result<()> {
+        let result = self.controller.apply(next, true);
+        self.rebuild_menu();
+        result
+    }
+
+    fn set_icon(&self, status: Status) {
+        if self.icon.get() != status && self.tray.set_icon(Some(status_icon(status))).is_ok() {
+            self.icon.set(status);
+        }
+    }
+
+    pub fn refresh_metrics(&self, summary: String) {
+        if self.controller.is_running() {
+            self.menu.metrics.set_text(summary);
+            let mut state = crate::diagnostics::health();
+            if let Some(error) = self.controller.error() {
+                state = format!("{error} · {state}");
+            }
+            let icon = if crate::diagnostics::degraded() {
+                Status::Processing
+            } else {
+                Status::Running
+            };
+            self.set_icon(icon);
+            let count = Proxy::summary().len();
+            let latency = Proxy::latency();
+            self.menu
+                .status
+                .set_text(format!("SSH × {count} · {latency} ms · {state}"));
+        }
     }
 
     fn open_release(&self) {

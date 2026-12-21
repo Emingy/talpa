@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use tokio::process::Command;
 
-use super::{mask_base, normalize_prefix, DnsConfigurator, ProcessControl, RouteManager, ShellOpen, TunHandle};
+use super::{DnsConfigurator, RouteManager, ShellOpen, TunHandle, mask_base, normalize_prefix};
 use crate::config;
 
 pub struct Linux;
@@ -15,23 +15,29 @@ pub struct Linux;
 impl RouteManager for Linux {
     async fn add_route(tun: &TunHandle, dst: &str) -> Result<()> {
         let prefix = normalize_prefix(dst);
-        // `replace` is idempotent: adds if missing, updates if present — also
-        // covers re-adding a route a VPN flushed.
         let status = Command::new("ip")
-            .args(["route", "replace", &prefix, "via", &tun.gateway, "dev", &tun.name])
+            .args([
+                "route",
+                "add",
+                &prefix,
+                "via",
+                &tun.gateway,
+                "dev",
+                &tun.name,
+            ])
             .status()
             .await
-            .context("failed to run ip route replace")?;
+            .context("failed to run ip route add")?;
         if !status.success() {
-            anyhow::bail!("ip route replace failed for {dst}");
+            anyhow::bail!("ip route add failed for {dst}");
         }
         Ok(())
     }
 
-    async fn del_route(dst: &str) -> Result<()> {
+    async fn del_route(tun: &TunHandle, dst: &str) -> Result<()> {
         let prefix = normalize_prefix(dst);
         Command::new("ip")
-            .args(["route", "del", &prefix])
+            .args(["route", "del", &prefix, "dev", &tun.name])
             .status()
             .await
             .context("failed to run ip route del")?;
@@ -69,11 +75,19 @@ impl DnsConfigurator for Linux {
     /// systemd-resolved: `resolvectl dns <link> <ip>` plus routing-only domains
     /// (`~domain`). Reverting the link clears any previously-set masks.
     async fn apply(tun: Option<&TunHandle>, listen_addr: &str, masks: &[String]) -> Result<()> {
-        let link = tun.map(|t| t.name.as_str()).context("no TUN link for DNS config")?;
-        let ip = listen_addr.rsplit_once(':').map(|(h, _)| h).unwrap_or("127.0.0.1");
+        let link = tun
+            .map(|t| t.name.as_str())
+            .context("no TUN link for DNS config")?;
+        let ip = listen_addr
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or("127.0.0.1");
 
         // Start clean so disabled masks don't linger on the link.
-        let _ = Command::new("resolvectl").args(["revert", link]).status().await;
+        let _ = Command::new("resolvectl")
+            .args(["revert", link])
+            .status()
+            .await;
 
         if masks.is_empty() {
             return Ok(());
@@ -93,34 +107,37 @@ impl DnsConfigurator for Linux {
         for mask in masks {
             args.push(format!("~{}", mask_base(mask)));
         }
-        let status = Command::new("resolvectl").args(&args).status().await
+        let status = Command::new("resolvectl")
+            .args(&args)
+            .status()
+            .await
             .context("failed to run resolvectl domain")?;
         if !status.success() {
             anyhow::bail!("resolvectl domain failed for {link}");
         }
-        log::info!("[DNS] systemd-resolved routing {} domain(s) via {link}", masks.len());
+        log::info!(
+            "[DNS] systemd-resolved routing {} domain(s) via {link}",
+            masks.len()
+        );
         Ok(())
     }
 
     async fn clear(tun: Option<&TunHandle>, _masks: &[String]) {
         if let Some(t) = tun {
-            let _ = Command::new("resolvectl").args(["revert", &t.name]).status().await;
+            let _ = Command::new("resolvectl")
+                .args(["revert", &t.name])
+                .status()
+                .await;
             log::info!("[DNS] systemd-resolved link reverted: {}", t.name);
         }
     }
 
     async fn flush_cache() {
-        let _ = Command::new("resolvectl").arg("flush-caches").status().await;
-        log::info!("[DNS] cache flushed");
-    }
-}
-
-impl ProcessControl for Linux {
-    async fn terminate_pid(pid: u32) {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+        let _ = Command::new("resolvectl")
+            .arg("flush-caches")
             .status()
             .await;
+        log::info!("[DNS] cache flushed");
     }
 }
 

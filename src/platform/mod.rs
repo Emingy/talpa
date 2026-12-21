@@ -12,17 +12,17 @@
 
 use anyhow::Result;
 
-#[cfg(target_os = "macos")]
-mod macos;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-#[cfg(target_os = "macos")]
-pub use macos::MacOs as Sys;
 #[cfg(target_os = "linux")]
 pub use linux::Linux as Sys;
+#[cfg(target_os = "macos")]
+pub use macos::MacOs as Sys;
 #[cfg(target_os = "windows")]
 pub use windows::Windows as Sys;
 
@@ -44,7 +44,7 @@ pub trait RouteManager {
     /// Add (or refresh) a route for `dst` through the tunnel. Idempotent.
     async fn add_route(tun: &TunHandle, dst: &str) -> Result<()>;
     /// Remove the route for `dst`. Best-effort.
-    async fn del_route(dst: &str) -> Result<()>;
+    async fn del_route(tun: &TunHandle, dst: &str) -> Result<()>;
     /// Whether a route for `dst` currently points through the tunnel.
     async fn route_present(tun: &TunHandle, dst: &str) -> bool;
 
@@ -68,13 +68,6 @@ pub trait DnsConfigurator {
     async fn clear(tun: Option<&TunHandle>, masks: &[String]);
     /// Flush the OS DNS resolver cache.
     async fn flush_cache();
-}
-
-/// Process control for the spawned ssh proxy.
-#[allow(async_fn_in_trait)]
-pub trait ProcessControl {
-    /// Terminate the process with the given PID (graceful where possible).
-    async fn terminate_pid(pid: u32);
 }
 
 /// Open a path in the user's default handler (config editor).

@@ -1,4 +1,6 @@
 mod controller;
+mod live;
+pub mod settings;
 mod tray;
 
 use tao::event::{Event, StartCause};
@@ -13,6 +15,13 @@ use tray::{Action, Ui};
 /// start/stop tasks when they finish.
 pub(crate) enum UserEvent {
     Menu(MenuEvent),
+    Settings(
+        serde_json::Value,
+        Box<crate::config::Config>,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ),
+    Metrics(String),
+    Failure(String),
     /// A spawned start finished; payload is whether it succeeded.
     PipelineStarted(bool),
     /// A spawned stop finished.
@@ -70,6 +79,17 @@ pub fn run(config_path: String) {
                     std::process::exit(0);
                 }
             }
+            Event::UserEvent(UserEvent::Settings(base, next, reply)) => {
+                if let Some(ui) = ui.as_mut() {
+                    let result = live::check_base(&base).and_then(|_| ui.save_settings(*next));
+                    let _ = reply.send(result.map_err(|e| e.to_string()));
+                }
+            }
+            Event::UserEvent(UserEvent::Failure(message)) => {
+                if let Some(ui) = ui.as_mut() {
+                    ui.show_error(message);
+                }
+            }
             Event::UserEvent(UserEvent::PipelineStarted(ok)) => {
                 if let Some(ui) = ui.as_mut() {
                     ui.on_pipeline_started(ok);
@@ -83,6 +103,11 @@ pub fn run(config_path: String) {
             Event::UserEvent(UserEvent::UpdateChecked(status)) => {
                 if let Some(ui) = ui.as_mut() {
                     ui.on_update_checked(status);
+                }
+            }
+            Event::UserEvent(UserEvent::Metrics(summary)) => {
+                if let Some(ui) = ui.as_mut() {
+                    ui.refresh_metrics(summary);
                 }
             }
             _ => {}

@@ -1,41 +1,49 @@
+use crate::{config::config, core::socks::Proxy};
 use anyhow::Result;
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio_socks::tcp::Socks5Stream;
 
-use crate::config::config;
+static IDLE: LazyLock<Mutex<HashMap<String, TcpStream>>> = LazyLock::new(Default::default);
 
 pub struct Forwarder;
 
 impl Forwarder {
-    pub async fn forward(packet: &[u8]) -> Result<Vec<u8>> {
-        let upstream = UdpSocket::bind("0.0.0.0:0").await?;
-        upstream.send_to(packet, &config().dns.upstream_addr).await?;
-
-        let mut buf = [0u8; 4096];
-        let (size, _) = upstream.recv_from(&mut buf).await?;
-
-        Ok(buf[..size].to_vec())
+    pub fn clear() {
+        IDLE.lock().unwrap().clear()
     }
 
-    pub async fn forward_via_socks(packet: &[u8]) -> Result<Vec<u8>> {
-        let cfg = config();
-        let mut stream: Socks5Stream<tokio::net::TcpStream> =
-            Socks5Stream::connect(cfg.socks.addr().as_str(), cfg.dns.upstream_socks_addr.as_str())
-                .await?;
+    pub async fn forward(packet: &[u8]) -> Result<Vec<u8>> {
+        let upstream = UdpSocket::bind("0.0.0.0:0").await?;
+        upstream.connect(&config().dns.upstream_addr).await?;
+        upstream.send(packet).await?;
+        let mut buf = vec![0; 65535];
+        let size = upstream.recv(&mut buf).await?;
+        buf.truncate(size);
+        Ok(buf)
+    }
 
-        // DNS over TCP: 2-byte big-endian length prefix
-        let len = (packet.len() as u16).to_be_bytes();
-        stream.write_all(&len).await?;
+    pub async fn forward_via_socks(packet: &[u8], target: &str) -> Result<Vec<u8>> {
+        let addr = Proxy::dns_addr(target)?;
+        let upstream = &config().dns.upstream_socks_addr;
+        let key = format!("{target}/{addr}/{upstream}");
+        let idle = IDLE.lock().unwrap().remove(&key);
+        let mut stream = match idle {
+            Some(s) => s,
+            None => Socks5Stream::connect(addr.as_str(), upstream.as_str())
+                .await?
+                .into_inner(),
+        };
+        stream.set_nodelay(true)?;
+        stream.write_u16(packet.len().try_into()?).await?;
         stream.write_all(packet).await?;
-
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await?;
-        let resp_len = u16::from_be_bytes(len_buf) as usize;
-
-        let mut resp = vec![0u8; resp_len];
-        stream.read_exact(&mut resp).await?;
-
-        Ok(resp)
+        let mut response = vec![0; stream.read_u16().await? as usize];
+        stream.read_exact(&mut response).await?;
+        IDLE.lock().unwrap().insert(key, stream);
+        Ok(response)
     }
 }

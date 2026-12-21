@@ -16,7 +16,7 @@
 Talpa operates at the network layer, which the OS guards behind elevated privileges. It requires root (Administrator on Windows) to:
 
 - **Create the TUN device** — opening a virtual network interface (`utun` / `tun` / wintun) is a privileged operation.
-- **Modify the routing table** — installing host (`/32`) and static routes so matched traffic flows through the TUN.
+- **Modify the routing table** — installing a Fake IP subnet and configured static routes so matched traffic flows through the TUN.
 - **Reconfigure DNS** — installing per-domain split-DNS rules (macOS `/etc/resolver`, Linux `systemd-resolved`, Windows NRPT) and binding the local resolver on port `53` (a privileged port).
 
 All of these are reversed on exit. Without elevation the tool cannot create the interface or change routing/DNS, so it must run as root (`sudo`) on macOS/Linux and elevated on Windows.
@@ -37,15 +37,12 @@ Every OS-specific operation (routing, split-DNS, TUN setup) lives behind a platf
 
 ## Features
 
-- Routes traffic for matched domains and IP subnets through a SOCKS5 proxy over an SSH tunnel
-- Userspace **TUN device** + TCP/IP stack (`ipstack`) — no system-wide proxy settings are touched
-- **Surgical split-DNS**: matched domains are resolved by a local DNS server and routed per-domain, fully reversible (macOS `/etc/resolver`, Linux `systemd-resolved`, Windows NRPT) — a VPN's default DNS can't override matched domains
-- Local DNS proxy on `127.0.0.1:53` (UDP **and** TCP) — matched domains resolved over SOCKS, everything else via the upstream resolver
-- Per-IP **host routes** (`/32`) for resolved addresses always win over a VPN's default route; a background task re-adds any routes a VPN flushes
-- TTL-based route expiry for DNS-derived routes; always-on `static_routes` (single IP or CIDR)
-- Auto-manages the SSH tunnel (`ssh -D`) — waits until the SOCKS port is live before bringing up TUN/DNS, monitors the child, tears down cleanly
-- Domain pattern matching: `*.example.com` (one level), `**.example.com` (any depth), exact
-- Controlled entirely from the tray menu — Start/Stop, per-domain toggles, open config/logs, reload config
+- Split DNS on macOS, Linux and Windows. Matched A queries receive a virtual IPv4 address. The TUN forwards TCP by domain through SSH SOCKS5. Static routes retain the original destination IP.
+- A dedicated DNS tunnel and one initial traffic tunnel per distinct SSH target. Traffic tunnels scale independently up to `ssh.max_tunnels`. Existing connections finish before a tunnel is retired.
+- DNS caching, request coalescing, refresh on hot cache hits and up to 30 seconds of stale answers on upstream I/O failures. Clearing the DNS cache preserves virtual addresses for the life of the process.
+- Connection statistics, per-domain traffic, diagnostics, additional profiles and a built-in settings window in the tray.
+- Automatic SSH restart with backoff and periodic network checks. The local process guard closes its SSH child if the parent exits.
+- No UDP forwarding. Talpa attempts a local ICMP port-unreachable response to UDP/443 to encourage browser fallback to TCP.
 
 ---
 
@@ -109,7 +106,46 @@ Config is YAML. On first run, if the file is missing, a default template (the co
 
 To use a custom path, pass it as the first argument: `sudo ./talpa /path/to/config.yml`
 
-Sections: `ssh.target`, `socks.port`, `tun.{address,gateway,netmask,mtu,min_ttl_secs,static_routes}`, `dns.{listen_addr,upstream_addr,upstream_socks_addr}`, `domains`. Any omitted field merges over the built-in defaults; see [config.example.yml](config.example.yml) for every option. Edit, then **Reload config** from the tray menu.
+Open **Настройки** from the tray to edit the current configuration. Saving rewrites the YAML, including defaults, and removes comments. An active session restarts when applying the form. Keep a copy of hand-edited files. The tray Kill Switch toggle takes effect for new connections without restarting the SSH pool.
+
+The first SSH target uses `socks.port` for traffic. Other listeners bind temporary IPv4 loopback ports. OpenSSH uses `StrictHostKeyChecking=accept-new` and rejects changed host keys. The SSH host must be reachable outside the configured routes. Stop an older Talpa instance before launching this build.
+
+The default Fake IP network is `198.18.0.0/15`. Choose a separate IPv4 subnet if it overlaps your VPN or local networks. Virtual addresses remain assigned until the app exits. Restart clients that retain stale DNS entries across app restarts. AAAA, SVCB and HTTPS hints for proxied names are suppressed. Rules use the longest matching domain suffix, then exact names, one-level and recursive patterns in that order. Direct rules win exact ties. Static routes use the longest network prefix.
+
+Example additional settings
+
+```yaml
+direct: ["public.example.org"]
+profiles:
+  - name: lab
+    enabled: true
+    target: user@lab-gateway
+    domains: ["**.lab.example.org"]
+    static_routes: ["172.22.*"]
+```
+
+**Fallback policy.** Direct fallback is off by default. When there is no healthy traffic tunnel, `direct_on_failure: true` or a match in `fallback_domains` permits a direct DNS lookup and a direct TCP connection for a proxied name. This may disclose the name to the configured direct resolver. `protected_domains` and `kill_switch: true` override that permission. Static IP routes have no direct fallback. The switch applies inside the running Talpa pipeline. It cannot enforce OS-wide filtering after a crash, on shutdown, or when applications bypass split DNS.
+
+## Миграция настроек при обновлении
+
+При первом запуске после обновления Talpa проверяет версию схемы `schema_version`. Для YAML без номера схемы Talpa сохраняет исходный файл рядом как `config.yml.v0.bak`, затем атомарно заменяет рабочий файл. Если копия уже есть, к имени добавляется номер. Комментарии и исходное форматирование сохраняются в резервной копии. Новые поля получают значения по умолчанию. При следующих запусках файл текущей версии остаётся без изменений.
+
+В стандартном каталоге приоритет у `config.yml`. Если его нет, Talpa импортирует из старого `config.toml` домены, IPv4-маршруты, настройки SSH-туннеля и DNS. Исходный TOML остаётся на месте. Для SSH требуется ключ. Пароль, настройки системного прокси и порт старого локального прокси не переносятся. На Windows и Linux локальный DNS использует порт 53.
+
+Неподдерживаемые параметры и более новая версия YAML останавливают миграцию до перезаписи файла. Для возврата к предыдущей версии закройте Talpa и восстановите исходный YAML из копии. Команда `diagnose` только читает настройки.
+
+## Diagnostics
+
+```bash
+talpa diagnose
+talpa diagnose api.example.org
+talpa diagnose api.example.org /path/to/config.yml
+cargo test --release --test transport -- --nocapture
+```
+
+The optional `probe_domain` must match a proxy rule. When set, the running app checks the remote DNS server and performs HTTPS HEAD requests through SOCKS about every 15 seconds. With a numeric SSH address, the same periodic check includes three ICMP echo requests. Leave it empty to avoid periodic requests to a site. HTTPS diagnostics require curl. For a numeric IPv4 SSH host, the report also samples three ICMP echo requests. Unanswered echo requests may reflect firewall policy. The standalone CLI can access the primary fixed SOCKS port. Use the tray for profiles using ephemeral ports.
+
+The transport test compares ipstack and smoltcp over an in-memory link with one and four streams. It does not measure internet or SSH throughput.
 
 ---
 
@@ -131,6 +167,7 @@ Sections: `ssh.target`, `socks.port`, `tun.{address,gateway,netmask,mtu,min_ttl_
 |---|---|
 | `1.2.3.4` | exact address |
 | `10.0.0.0/8` | entire subnet (CIDR) |
+| `192.168.*` | equivalent to `192.168.0.0/16` |
 
 ---
 
@@ -149,18 +186,15 @@ Pushing the tag triggers CI: builds the macOS `.app`/`.dmg`, the Linux tarball, 
 ## How it works
 
 1. App starts with the proxy **stopped**
-2. Click **Start** — stages come up sequentially: SSH SOCKS5 tunnel (waits until the SOCKS port accepts a connection) → TUN device + ipstack → local DNS server
-3. DNS queries for matched domains are resolved over SOCKS and each resolved IP gets a host route through the TUN; non-matched queries go to the upstream resolver
-4. TCP connections to routed IPs enter the TUN, are picked up by the userspace stack, and proxied through SOCKS5 to their original destination; everything else connects directly
-5. Click **Stop** or **Quit** — stages tear down in reverse and all routing/DNS changes are rolled back automatically
+2. Click **Start**. Talpa opens the SSH listeners, verifies SOCKS5, creates the TUN interface, installs the virtual subnet and static routes, and configures split DNS.
+3. For virtual addresses, Talpa opens SOCKS5 connections by domain. If that fails before data transfer, Talpa can retry through SSH using the configured remote DNS server. TLS validation stays with the client.
+4. Open the traffic row for a snapshot of connections and byte counts. The displayed latency is the latest SOCKS connection time across active traffic tunnels.
+5. Click **Stop** or **Quit** to remove Talpa routes, release DNS settings and stop its SSH processes.
 
-## Status indicators
+## Обновление данных в трее и окнах
 
-| Icon | Label | Meaning |
-|---|---|---|
-| ○ | Proxy: Stopped | Not running |
-| ● (blue) | Proxy: Connecting… | Starting up, waiting for SSH tunnel |
-| ● (orange) | Proxy: Tunnel down | Running, but SSH tunnel failed to connect |
-| ● (green) | Proxy: Running | All systems up |
+Во время подключения Talpa каждую секунду пересчитывает скорость и обновляет статистику в трее. Открытые окна показывают активные TCP-соединения, SSH-туннели и трафик. При запуске, остановке и ошибке подключения состояние передаётся сразу.
 
-Clicking **Stop** during *Connecting* cancels startup immediately.
+Окна диагностики используют общую проверку. Она запускается при открытии первого окна и затем каждые 15 секунд. После закрытия последнего окна дополнительные проверки прекращаются. Фоновая проверка состояния туннеля продолжает работать.
+
+Изменения из трея и других окон попадают в открытые настройки. Если одно поле изменили одновременно, Talpa предлагает выбрать версию, сохраняя независимые правки. Списки доменов и маршрутов сравниваются целиком. Временно отключённые в трее домены отображаются отдельно. Если сохранить настройки не удалось, окно остаётся открытым с черновиком.

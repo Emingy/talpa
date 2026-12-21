@@ -2,7 +2,10 @@ use tao::event_loop::EventLoopProxy;
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
-use super::UserEvent;
+use super::{
+    UserEvent,
+    live::{Feed, Window},
+};
 use crate::config::Config;
 use crate::core::dns::Server as DnsServer;
 use crate::core::socks::Proxy;
@@ -29,6 +32,7 @@ pub enum Status {
 /// blocking — they run to completion before returning.
 pub struct Controller {
     rt: Runtime,
+    feed: Feed,
     shutdown: Option<CancellationToken>,
     config_path: String,
     status: Status,
@@ -37,8 +41,17 @@ pub struct Controller {
 
 impl Controller {
     pub fn new(config_path: String, proxy: EventLoopProxy<UserEvent>) -> anyhow::Result<Self> {
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-        Ok(Self { rt, shutdown: None, config_path, status: Status::Stopped, proxy })
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            feed: Feed::new(&rt, proxy.clone()),
+            rt,
+            shutdown: None,
+            config_path,
+            status: Status::Stopped,
+            proxy,
+        })
     }
 
     pub fn status(&self) -> Status {
@@ -57,7 +70,8 @@ impl Controller {
     async fn bring_up(token: CancellationToken) -> anyhow::Result<()> {
         Proxy::start().await?;
         Tunnel::start(token.clone()).await?;
-        DnsServer::start(token).await?;
+        DnsServer::start(token.clone()).await?;
+        crate::diagnostics::monitor(token);
         Ok(())
     }
 
@@ -85,6 +99,9 @@ impl Controller {
                 Self::tear_down().await;
             }
             let _ = proxy.send_event(UserEvent::PipelineStarted(res.is_ok()));
+            if let Err(e) = res {
+                let _ = proxy.send_event(UserEvent::Failure(e.to_string()));
+            }
         });
     }
 
@@ -124,43 +141,78 @@ impl Controller {
         log::info!("[UI] pipeline stopped");
     }
 
-    /// Re-reads the config file. If the pipeline was running, restarts it so the
-    /// new values (TUN params, DNS bind, domains) take effect. Blocking, so the
-    /// caller can rebuild the menu immediately afterwards.
-    pub fn reload(&mut self) {
-        if self.status == Status::Processing {
-            return;
-        }
-        let was_running = self.is_running();
-        if let Some(token) = self.shutdown.take() {
-            self.rt.block_on(async move {
-                token.cancel();
-                Self::tear_down().await;
-            });
-        }
+    pub fn error(&self) -> Option<String> {
+        self.feed.error()
+    }
 
-        match Config::reload(&self.config_path) {
-            Ok(()) => log::info!("[UI] config reloaded from {}", self.config_path),
-            Err(e) => log::error!("[UI] config reload failed: {e}"),
-        }
+    pub fn publish(&self, error: Option<String>) {
+        self.feed.publish(self.status, error);
+    }
 
-        if was_running {
-            let token = CancellationToken::new();
-            match self.rt.block_on(Self::bring_up(token.clone())) {
-                Ok(()) => {
-                    self.shutdown = Some(token);
-                    self.status = Status::Running;
-                }
-                Err(e) => {
-                    log::error!("[UI] restart after reload failed: {e}");
-                    token.cancel();
-                    self.rt.block_on(Self::tear_down());
-                    self.status = Status::Error;
-                }
+    pub fn window(&self, window: Window) {
+        let proxy = self.proxy.clone();
+        let feed = self.feed.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = feed.open(window, proxy.clone()).await {
+                let _ = proxy.send_event(UserEvent::Failure(e.to_string()));
             }
-        } else {
-            self.status = Status::Stopped;
+        });
+    }
+
+    pub fn flush(&self) {
+        self.rt.spawn(DnsServer::flush());
+    }
+
+    fn activate(&mut self, cfg: std::sync::Arc<Config>, running: bool) -> anyhow::Result<()> {
+        self.shutdown();
+        Config::replace(cfg);
+        self.status = Status::Stopped;
+        if !running {
+            return Ok(());
         }
+        let token = CancellationToken::new();
+        self.shutdown = Some(token.clone());
+        if let Err(e) = self.rt.block_on(Self::bring_up(token)) {
+            self.shutdown();
+            self.status = Status::Error;
+            return Err(e);
+        }
+        self.status = Status::Running;
+        Ok(())
+    }
+
+    pub fn apply(&mut self, cfg: Config, persist: bool) -> anyhow::Result<()> {
+        if self.status == Status::Processing {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+        }
+        crate::core::routing::validate(&cfg)?;
+        let old = crate::config::config();
+        if persist {
+            old.check_saved_version(self.config_path.as_ref())?;
+        }
+        let running = self.is_running();
+        if running {
+            self.feed.publish(Status::Processing, None);
+        }
+        let next = std::sync::Arc::new(cfg);
+        let result = self.activate(next.clone(), running).and_then(|_| {
+            if persist {
+                next.save(self.config_path.as_ref())
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = result {
+            self.activate(old, running)
+                .map_err(|rollback| anyhow::Error::msg(format!("{error} / {rollback}")))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn reload(&mut self) -> anyhow::Result<()> {
+        let cfg = Config::read_from(self.config_path.as_ref())?;
+        self.apply(cfg, false)
     }
 
     /// Re-applies split-DNS to match current domain toggles (used when a domain

@@ -7,9 +7,15 @@
 # Edit the values below, then Reload config from the tray menu.
 # Any omitted field falls back to the built-in default shown below.
 
+schema_version: 1
+
 ssh:
   # user@host for the SSH SOCKS5 tunnel.
   target: "user@remote-host"
+  max_tunnels: 4
+  connections_per_tunnel: 30
+  cooldown_secs: 15
+  idle_secs: 120
 
 socks:
   # Local port for the ssh -D SOCKS5 proxy.
@@ -20,11 +26,13 @@ tun:
   gateway: "10.0.0.1"        # route target / peer address
   netmask: "255.255.255.0"
   mtu: 1500
-  min_ttl_secs: 60           # floor for DNS-derived route TTLs
+  min_ttl_secs: 60
+  fake_ip_range: "198.18.0.0/15"
+  buffer_size: 32768
+  nodelay: true
+  keepalive_secs: 30
   # Always-present routes, independent of DNS. Single IP or CIDR subnet.
-  static_routes:
-    # - "1.2.3.4"
-    # - "10.20.0.0/16"
+  static_routes: []
 
 dns:
   listen_addr: "127.0.0.1:53"           # local DNS proxy bind address
@@ -39,3 +47,11 @@ domains:
   - "**.example.com"
   - "*.internal.example.org"
   - "example.net"
+
+direct: []
+kill_switch: false
+direct_on_failure: false
+protected_domains: []
+fallback_domains: []
+probe_domain: ""
+profiles: []

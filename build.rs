@@ -31,10 +31,9 @@ fn main() {
 /// Read `package.metadata.bundle.name` from `Cargo.toml` and expose it as the
 /// `BUNDLE_NAME` compile-time env var.
 fn emit_bundle_name() {
-    let manifest: toml::Value = toml::from_str(
-        &std::fs::read_to_string("Cargo.toml").expect("Cargo.toml not found"),
-    )
-    .expect("invalid Cargo.toml");
+    let manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string("Cargo.toml").expect("Cargo.toml not found"))
+            .expect("invalid Cargo.toml");
 
     let name = manifest
         .get("package")

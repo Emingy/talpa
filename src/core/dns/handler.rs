@@ -1,39 +1,16 @@
+use super::constants::*;
 use anyhow::Result;
-use hickory_proto::op::Message;
+use hickory_proto::op::{Message, ResponseCode};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::UdpSocket;
+use tokio::time::{sleep, timeout};
 
-use crate::core::tunnel::Tunnel;
-
-use super::forwarder::Forwarder;
-use super::utils::{get_addresses_from_response, match_domain};
-
-/// Logs the incoming query name/type and which upstream path it takes, so a
-/// "wrong answer" can be traced to either the match decision or the upstream.
-fn log_query(packet: &[u8], matched: bool) {
-    if let Ok(msg) = Message::from_vec(packet)
-        && let Some(q) = msg.queries.first()
-    {
-        log::debug!(
-            "[DNS] query {} {:?} -> {}",
-            q.name(),
-            q.query_type(),
-            if matched { "socks (matched)" } else { "direct" }
-        );
-    }
-}
-
-/// Logs the upstream response code and answer count.
-fn log_response(resp: &[u8]) {
-    if let Ok(msg) = Message::from_vec(resp) {
-        log::debug!(
-            "[DNS] response {:?}, {} answer(s)",
-            msg.metadata.response_code,
-            msg.answers.len()
-        );
-    }
-}
-
+use super::utils;
+use crate::{
+    config::config,
+    core::{routing, stats},
+};
+use hickory_proto::rr::{DNSClass, RecordType};
 pub struct Handler;
 
 impl Handler {
@@ -47,30 +24,70 @@ impl Handler {
         }
     }
 
-    /// Resolve a raw DNS query packet. Matched domains are forwarded through the
-    /// SOCKS tunnel and their resolved IPs get a host route through the TUN;
-    /// everything else goes to the plain upstream resolver. Transport-agnostic,
-    /// so both the UDP and TCP listeners share this.
     pub async fn resolve(packet: &[u8]) -> Result<Vec<u8>> {
-        let matched = match_domain(packet);
-        log_query(packet, matched);
-
-        let resp = if matched {
-            Forwarder::forward_via_socks(packet).await?
-        } else {
-            Forwarder::forward(packet).await?
-        };
-
-        log_response(&resp);
-
-        if matched {
-            for (ip, ttl) in get_addresses_from_response(&resp) {
-                if let Err(e) = Tunnel::add_route(ip, ttl).await {
-                    log::error!("[TUN] route error: {e}");
-                }
+        let request = Message::from_vec(packet)?;
+        stats::dns_query();
+        match Self::lookup(packet, &request).await {
+            Ok(resp) => Ok(resp),
+            Err(error) => {
+                stats::dns_error();
+                log::error!("{}", UPSTREAM_ERROR.replace("{}", &error.to_string()));
+                server_failure(packet)
             }
         }
-
-        Ok(resp)
     }
+
+    async fn lookup(packet: &[u8], request: &Message) -> Result<Vec<u8>> {
+        let [q] = request.queries.as_slice() else {
+            return server_failure(packet);
+        };
+        let domain = q
+            .name()
+            .to_ascii()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let cfg = config();
+        let target = routing::rule(&cfg, &domain).and_then(|(_, t)| t);
+        if target.is_some()
+            && q.query_class() == DNSClass::IN
+            && matches!(
+                q.query_type(),
+                RecordType::A
+                    | RecordType::AAAA
+                    | RecordType::HTTPS
+                    | RecordType::SVCB
+                    | RecordType::ANY
+            )
+        {
+            return utils::synthetic(
+                request,
+                cfg.tun.fake_ip_range,
+                &domain,
+                cfg.tun.min_ttl_secs.max(1) as u32,
+            );
+        }
+        utils::cached(packet, target, request.metadata.id).await
+    }
+}
+
+pub(super) async fn query_with_retry<F, Fut>(mut query: F) -> Result<Vec<u8>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Vec<u8>>>,
+{
+    if let Ok(Ok(response)) = timeout(QUERY_TIMEOUT, query()).await {
+        return Ok(response);
+    }
+    sleep(RETRY_DELAY).await;
+    timeout(QUERY_TIMEOUT, query()).await?
+}
+
+pub(super) fn server_failure(packet: &[u8]) -> Result<Vec<u8>> {
+    let request = Message::from_vec(packet)?;
+    let header = request.metadata;
+    let mut reply = Message::error_msg(header.id, header.op_code, ResponseCode::ServFail);
+    reply.metadata.recursion_desired = header.recursion_desired;
+    reply.metadata.recursion_available = true;
+    reply.queries = request.queries;
+    Ok(reply.to_vec()?)
 }

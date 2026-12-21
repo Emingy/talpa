@@ -4,8 +4,10 @@
 use anyhow::{Context, Result};
 use tokio::process::Command;
 
-use super::{mask_base, DnsConfigurator, ProcessControl, RouteManager, ShellOpen, TunHandle};
+use super::{DnsConfigurator, RouteManager, ShellOpen, TunHandle, mask_base};
 use crate::config;
+
+const OWNER: &str = "# Talpa split DNS\n";
 
 pub struct MacOs;
 
@@ -14,9 +16,22 @@ fn route_flag(dst: &str) -> &'static str {
     if dst.contains('/') { "-net" } else { "-host" }
 }
 
-/// Destination usable with `route get` — strips the CIDR suffix.
-fn probe_dst(dst: &str) -> &str {
-    dst.split('/').next().unwrap_or(dst)
+#[cfg(test)]
+mod tests;
+
+fn route_query(dst: &str) -> [&str; 4] {
+    ["-n", "get", route_flag(dst), dst]
+}
+
+fn route_matches_tun(output: &str, tun: &TunHandle) -> bool {
+    let mut fields = output.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        Some((key.trim(), value.trim()))
+    });
+    fields
+        .clone()
+        .any(|field| field == ("gateway", tun.gateway.as_str()))
+        && fields.any(|field| field == ("interface", tun.name.as_str()))
 }
 
 impl RouteManager for MacOs {
@@ -36,9 +51,9 @@ impl RouteManager for MacOs {
         Ok(())
     }
 
-    async fn del_route(dst: &str) -> Result<()> {
+    async fn del_route(tun: &TunHandle, dst: &str) -> Result<()> {
         Command::new("route")
-            .args(["delete", route_flag(dst), dst])
+            .args(["delete", route_flag(dst), dst, &tun.gateway])
             .status()
             .await
             .context("failed to run route delete")?;
@@ -47,17 +62,14 @@ impl RouteManager for MacOs {
 
     async fn route_present(tun: &TunHandle, dst: &str) -> bool {
         Command::new("route")
-            .args(["get", route_flag(dst), probe_dst(dst)])
+            .args(route_query(dst))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .output()
             .await
-            .map(|o| {
-                o.status.success()
-                    && String::from_utf8_lossy(&o.stdout)
-                        .contains(&format!("gateway: {}", tun.gateway))
+            .is_ok_and(|o| {
+                o.status.success() && route_matches_tun(&String::from_utf8_lossy(&o.stdout), tun)
             })
-            .unwrap_or(false)
     }
 
     fn configure_tun(c: &mut tun::Configuration, tun: &config::Tun) {
@@ -75,44 +87,66 @@ impl DnsConfigurator for MacOs {
     /// Writes a `/etc/resolver/<base>` file per enabled mask so macOS resolves
     /// those domains via us, and removes the file for disabled ones.
     async fn apply(_tun: Option<&TunHandle>, listen_addr: &str, masks: &[String]) -> Result<()> {
-        let _ = tokio::fs::create_dir_all("/etc/resolver").await;
-        let ip = listen_addr.rsplit_once(':').map(|(h, _)| h).unwrap_or("127.0.0.1");
+        tokio::fs::create_dir_all("/etc/resolver").await?;
+        let socket = listen_addr.parse::<std::net::SocketAddr>()?;
+        let body = format!(
+            "{OWNER}nameserver {}\nport {}\n",
+            socket.ip(),
+            socket.port()
+        );
         for mask in masks {
             let path = format!("/etc/resolver/{}", mask_base(mask));
-            match tokio::fs::write(&path, format!("nameserver {ip}\n")).await {
-                Ok(_) => log::info!("[DNS] resolver file: {path}"),
-                Err(e) => log::error!("[DNS] failed to write {path}: {e}"),
+            match tokio::fs::read_to_string(&path).await {
+                Ok(existing) if existing == body => continue,
+                Ok(existing) if existing.starts_with(OWNER) => {
+                    tokio::fs::remove_file(&path).await?
+                }
+                Ok(_) => return Err(crate::error::Error::Conflict(path).into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path)
+                .await?;
+            file.write_all(body.as_bytes()).await?;
+            file.flush().await?;
         }
         Ok(())
     }
 
     async fn clear(_tun: Option<&TunHandle>, masks: &[String]) {
         for mask in masks {
-            let _ = tokio::fs::remove_file(format!("/etc/resolver/{}", mask_base(mask))).await;
+            let path = format!("/etc/resolver/{}", mask_base(mask));
+            if tokio::fs::read_to_string(&path)
+                .await
+                .is_ok_and(|s| s.starts_with(OWNER))
+            {
+                let _ = tokio::fs::remove_file(path).await;
+            }
         }
-        log::info!("[DNS] resolver files removed");
     }
 
     async fn flush_cache() {
-        let _ = Command::new("dscacheutil").arg("-flushcache").status().await;
-        let _ = Command::new("killall").args(["-HUP", "mDNSResponder"]).status().await;
-        log::info!("[DNS] cache flushed");
-    }
-}
-
-impl ProcessControl for MacOs {
-    async fn terminate_pid(pid: u32) {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+        let _ = Command::new("dscacheutil")
+            .arg("-flushcache")
             .status()
             .await;
+        let _ = Command::new("killall")
+            .args(["-HUP", "mDNSResponder"])
+            .status()
+            .await;
+        log::info!("[DNS] cache flushed");
     }
 }
 
 impl ShellOpen for MacOs {
     fn open_path(path: &str) -> Result<()> {
-        std::process::Command::new("open").args(["-t", path]).spawn()?;
+        std::process::Command::new("open")
+            .args(["-t", path])
+            .spawn()?;
         Ok(())
     }
 

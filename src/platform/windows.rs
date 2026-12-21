@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use std::path::PathBuf;
 use tokio::process::Command;
 
-use super::{mask_base, normalize_prefix, DnsConfigurator, ProcessControl, RouteManager, ShellOpen, TunHandle};
+use super::{DnsConfigurator, RouteManager, ShellOpen, TunHandle, mask_base, normalize_prefix};
 use crate::config;
 
 /// The wintun driver DLL, embedded at compile time. Place the official x64
@@ -20,18 +20,15 @@ const WINTUN_DLL: &[u8] = include_bytes!("../../assets/wintun.dll");
 
 /// Extracts the embedded `wintun.dll` to a temp file and returns its path, so
 /// the `tun` crate can load it (`platform_config().wintun_file`). Re-uses an
-/// already-extracted copy of the same size to avoid clobbering a loaded DLL.
+/// already-extracted copy of the same contents to avoid clobbering a loaded DLL.
 fn ensure_wintun() -> PathBuf {
     let dir = std::env::temp_dir().join("talpa");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("wintun.dll");
-    let up_to_date = std::fs::metadata(&path)
-        .map(|m| m.len() == WINTUN_DLL.len() as u64)
-        .unwrap_or(false);
-    if !up_to_date {
-        if let Err(e) = std::fs::write(&path, WINTUN_DLL) {
-            log::error!("[TUN] failed to extract wintun.dll: {e}");
-        }
+    if !std::fs::read(&path).is_ok_and(|bytes| bytes == WINTUN_DLL)
+        && let Err(e) = std::fs::write(&path, WINTUN_DLL)
+    {
+        log::error!("[TUN] failed to extract wintun.dll: {e}");
     }
     path
 }
@@ -69,11 +66,12 @@ impl RouteManager for Windows {
         Ok(())
     }
 
-    async fn del_route(dst: &str) -> Result<()> {
+    async fn del_route(tun: &TunHandle, dst: &str) -> Result<()> {
         let prefix = normalize_prefix(dst);
         ps(&format!(
-            "Remove-NetRoute -DestinationPrefix '{prefix}' -Confirm:$false \
-             -ErrorAction SilentlyContinue"
+            "Remove-NetRoute -DestinationPrefix '{prefix}' -InterfaceAlias '{}' -Confirm:$false \
+             -ErrorAction SilentlyContinue",
+            tun.name
         ))
         .await?;
         Ok(())
@@ -110,17 +108,20 @@ impl DnsConfigurator for Windows {
     /// via our local server (port 53). Clears stale rules first.
     async fn apply(tun: Option<&TunHandle>, listen_addr: &str, masks: &[String]) -> Result<()> {
         Self::clear(tun, masks).await;
-        let ip = listen_addr.rsplit_once(':').map(|(h, _)| h).unwrap_or("127.0.0.1");
+        let ip = listen_addr
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or("127.0.0.1");
         for mask in masks {
             let ns = format!(".{}", mask_base(mask));
             let out = ps(&format!(
-                "Add-DnsClientNrptRule -Namespace '{ns}' -NameServers '{ip}' -ErrorAction Stop"
+                "Add-DnsClientNrptRule -Comment 'Talpa' -Namespace '{ns}' -NameServers '{ip}' -ErrorAction Stop"
             ))
             .await?;
             if out.status.success() {
                 log::info!("[DNS] NRPT rule: {ns} -> {ip}");
             } else {
-                log::error!("[DNS] failed to add NRPT rule for {ns}");
+                return Err(crate::error::Error::Conflict(ns).into());
             }
         }
         Ok(())
@@ -130,7 +131,7 @@ impl DnsConfigurator for Windows {
         for mask in masks {
             let ns = format!(".{}", mask_base(mask));
             let _ = ps(&format!(
-                "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '{ns}' }} | \
+                "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '{ns}' -and $_.Comment -eq 'Talpa' }} | \
                  Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
             ))
             .await;
@@ -141,14 +142,6 @@ impl DnsConfigurator for Windows {
     async fn flush_cache() {
         let _ = ps("Clear-DnsClientCache").await;
         log::info!("[DNS] cache flushed");
-    }
-}
-
-impl ProcessControl for Windows {
-    async fn terminate_pid(pid: u32) {
-        let _ = super::quiet(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]))
-            .status()
-            .await;
     }
 }
 

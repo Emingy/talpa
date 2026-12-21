@@ -3,6 +3,8 @@
 
 mod config;
 mod core;
+mod diagnostics;
+mod error;
 mod paths;
 mod platform;
 mod ui;
@@ -13,6 +15,25 @@ use std::path::PathBuf;
 use config::Config;
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("diagnose") {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(pid: u32) -> i32;
+        }
+        unsafe {
+            AttachConsole(u32::MAX);
+        }
+    }
+    match std::env::args().nth(1).as_deref() {
+        Some("--ssh-guard") => {
+            return core::socks::guardian::run(std::env::args().skip(2).collect())
+                .map_err(Into::into);
+        }
+        Some("--settings-window") => return ui::settings::run(),
+        Some("diagnose") => return diagnostics::cli(std::env::args().skip(2).collect()),
+        _ => {}
+    }
     // On Unix, re-launch elevated via the platform's graphical auth prompt if not
     // already root (the tool needs root for TUN + routing/DNS). Windows uses the
     // embedded admin manifest (build.rs) instead.
@@ -23,22 +44,39 @@ fn main() -> anyhow::Result<()> {
 
     // First CLI arg overrides the config path; otherwise use the standard
     // per-OS config location, creating a default template on first run.
-    let config_path = match std::env::args().nth(1) {
-        Some(arg) => PathBuf::from(arg),
-        None => paths::default_config_path(),
-    };
-    if !config_path.exists() {
-        match paths::create_default_config(&config_path) {
-            Ok(()) => log::info!("[CONFIG] created default config at {}", config_path.display()),
-            Err(e) => log::error!("[CONFIG] failed to create {}: {e}", config_path.display()),
-        }
-    }
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    let default_path =
+        first.is_none() || first.as_deref() == Some(std::ffi::OsStr::new("--default-config"));
+    let config_path = if default_path { args.next() } else { first }
+        .map(PathBuf::from)
+        .unwrap_or_else(paths::default_config_path);
+    let legacy = default_path.then(|| paths::legacy_config_path(&config_path));
+    config::migration::prepare(&config_path, legacy.as_deref()).inspect_err(|e| {
+        log::error!(
+            "{}",
+            config::migration::FAILED.replace("{}", &e.to_string())
+        )
+    })?;
     Config::load(&config_path)?;
 
     // Hands the main thread to the status-bar/tray event loop. Start/stop and
     // config management happen from the tray menu; this never returns.
     ui::run(config_path.to_string_lossy().into_owned());
     Ok(())
+}
+
+#[cfg(unix)]
+fn launch_args() -> Vec<String> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        vec![
+            "--default-config".into(),
+            paths::default_config_path().to_string_lossy().into_owned(),
+        ]
+    } else {
+        args
+    }
 }
 
 /// On Unix, ensures the process runs as root. If it doesn't, re-launches the
@@ -72,7 +110,7 @@ fn ensure_root() {
 #[cfg(target_os = "macos")]
 fn elevate(exe: &std::path::Path) -> ! {
     let mut cmd = sh_quote(&exe.to_string_lossy());
-    for arg in std::env::args().skip(1) {
+    for arg in launch_args() {
         cmd.push(' ');
         cmd.push_str(&sh_quote(&arg));
     }
@@ -117,7 +155,7 @@ fn elevate(exe: &std::path::Path) -> ! {
         }
     }
     cmd.arg(exe);
-    cmd.args(std::env::args().skip(1));
+    cmd.args(launch_args());
     // pkexec runs the elevated process as its child; wait on it so this launcher
     // mirrors its lifetime (no Dock/taskbar entry exists for it on Linux anyway).
     match cmd.status() {
@@ -156,10 +194,15 @@ fn init_logging() {
         if let Some(parent) = file_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        if file_path
+            .metadata()
+            .is_ok_and(|info| info.len() > 8 * 1024 * 1024)
+        {
+            let _ = std::fs::rename(&file_path, file_path.with_extension("log.1"));
+        }
         if let Ok(file) = std::fs::OpenOptions::new()
             .create(true)
-            .write(true)
-            .truncate(true)
+            .append(true)
             .open(&file_path)
         {
             loggers.push(simplelog::WriteLogger::new(
